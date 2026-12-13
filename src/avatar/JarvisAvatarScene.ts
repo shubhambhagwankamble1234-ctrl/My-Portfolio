@@ -13,6 +13,11 @@ const PORTRAIT_HEIGHT = 2.8;
 
 const _dummyObj = new THREE.Object3D();
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 function detectSoftwareWebGL(): boolean {
   try {
     const canvas = document.createElement('canvas');
@@ -43,7 +48,7 @@ function createSoftParticleTexture(): THREE.CanvasTexture {
       size / 2,
       size / 2
     );
-    grad.addColorStop(0, 'rgba(180, 248, 255, 0.9)');
+    grad.addColorStop(0, 'rgba(180, 248, 255, 0.92)');
     grad.addColorStop(0.4, 'rgba(34, 211, 238, 0.5)');
     grad.addColorStop(1, 'rgba(0, 140, 255, 0)');
     ctx.fillStyle = grad;
@@ -94,6 +99,37 @@ function createProjectionGridTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createEnergyWaveTexture(): THREE.CanvasTexture {
+  const width = 256;
+  const height = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const vGrad = ctx.createLinearGradient(0, 0, 0, height);
+    vGrad.addColorStop(0, 'rgba(34, 211, 238, 0)');
+    vGrad.addColorStop(0.42, 'rgba(56, 189, 248, 0.35)');
+    vGrad.addColorStop(0.5, 'rgba(165, 243, 252, 0.95)');
+    vGrad.addColorStop(0.58, 'rgba(56, 189, 248, 0.35)');
+    vGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = vGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.globalCompositeOperation = 'destination-in';
+    const hGrad = ctx.createLinearGradient(0, 0, width, 0);
+    hGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    hGrad.addColorStop(0.2, 'rgba(255, 255, 255, 1)');
+    hGrad.addColorStop(0.8, 'rgba(255, 255, 255, 1)');
+    hGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = hGrad;
+    ctx.fillRect(0, 0, width, height);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export interface AvatarSceneCallbacks {
   onReady: () => void;
   onError: () => void;
@@ -119,18 +155,23 @@ export class JarvisAvatarScene {
   private wireframeMaterial: THREE.ShaderMaterial | null = null;
   private particleTexture: THREE.CanvasTexture;
   private emitterTexture: THREE.CanvasTexture;
+  private energyWaveTexture: THREE.CanvasTexture;
 
   private outerScanRing: THREE.Mesh | null = null;
   private innerScanRing: THREE.Mesh | null = null;
+  private emitterDiscMesh: THREE.Mesh | null = null;
+  private emitterRimMesh: THREE.Mesh | null = null;
   private tickInstanced: THREE.InstancedMesh | null = null;
+  private energyWaveMesh: THREE.Mesh | null = null;
   private particlePoints: THREE.Points | null = null;
-  private particleBaseY: Float32Array | null = null;
+  private particleBasePos: Float32Array | null = null;
+  private particleSeeds: Float32Array | null = null;
 
   private targetPointer = new THREE.Vector2(0, 0);
   private dampedPointer = new THREE.Vector2(0, 0);
   private targetHover = 0;
   private dampedHover = 0;
-  private dampedSmile = 0;
+  private rawTransform = 0;
 
   // Natural blinking state
   private nextBlinkTime = 2.4;
@@ -184,13 +225,19 @@ export class JarvisAvatarScene {
 
     this.particleTexture = createSoftParticleTexture();
     this.emitterTexture = createProjectionGridTexture();
-    this.disposables.push(this.particleTexture, this.emitterTexture);
+    this.energyWaveTexture = createEnergyWaveTexture();
+    this.disposables.push(
+      this.particleTexture,
+      this.emitterTexture,
+      this.energyWaveTexture
+    );
 
     this.setupLighting();
     this.buildEmitterPedestal();
     this.buildHudScanningRings();
     this.buildCircuitAccents();
     this.buildHolographicParticles();
+    this.buildTransitionEnergyWave();
     this.loadPortraitRig();
 
     this.scene.add(this.headRigGroup);
@@ -250,9 +297,9 @@ export class JarvisAvatarScene {
       transparent: true,
       opacity: 0.55,
     });
-    const rimMesh = new THREE.Mesh(rimGeo, rimMat);
-    rimMesh.position.y = 0.05;
-    this.emitterBaseGroup.add(rimMesh);
+    this.emitterRimMesh = new THREE.Mesh(rimGeo, rimMat);
+    this.emitterRimMesh.position.y = 0.05;
+    this.emitterBaseGroup.add(this.emitterRimMesh);
     this.disposables.push(rimGeo, rimMat);
 
     const discGeo = new THREE.PlaneGeometry(2.5, 2.5);
@@ -264,9 +311,9 @@ export class JarvisAvatarScene {
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const discMesh = new THREE.Mesh(discGeo, discMat);
-    discMesh.position.y = 0.058;
-    this.emitterBaseGroup.add(discMesh);
+    this.emitterDiscMesh = new THREE.Mesh(discGeo, discMat);
+    this.emitterDiscMesh.position.y = 0.058;
+    this.emitterBaseGroup.add(this.emitterDiscMesh);
     this.disposables.push(discGeo, discMat);
   }
 
@@ -355,18 +402,26 @@ export class JarvisAvatarScene {
   }
 
   private buildHolographicParticles() {
-    const count = 160;
+    const count = 210;
     const positions = new Float32Array(count * 3);
-    this.particleBaseY = new Float32Array(count);
+    this.particleBasePos = new Float32Array(count * 3);
+    this.particleSeeds = new Float32Array(count);
 
     for (let i = 0; i < count; i++) {
       const angle = Math.random() * Math.PI * 2;
-      const radius = 1.0 + Math.random() * 1.45;
+      const radius = i < 140 ? 0.95 + Math.random() * 1.45 : 0.25 + Math.random() * 0.85;
+      const x = Math.cos(angle) * radius;
       const y = (Math.random() - 0.5) * 3.0;
-      positions[i * 3] = Math.cos(angle) * radius;
+      const z = (Math.random() - 0.5) * 1.3 - 0.2;
+
+      positions[i * 3] = x;
       positions[i * 3 + 1] = y;
-      positions[i * 3 + 2] = (Math.random() - 0.5) * 1.4 - 0.35;
-      this.particleBaseY[i] = y;
+      positions[i * 3 + 2] = z;
+
+      this.particleBasePos[i * 3] = x;
+      this.particleBasePos[i * 3 + 1] = y;
+      this.particleBasePos[i * 3 + 2] = z;
+      this.particleSeeds[i] = Math.random() * Math.PI * 2;
     }
 
     const geo = new THREE.BufferGeometry();
@@ -375,7 +430,7 @@ export class JarvisAvatarScene {
     const mat = new THREE.PointsMaterial({
       map: this.particleTexture,
       color: 0x38bdf8,
-      size: 0.065,
+      size: 0.068,
       transparent: true,
       opacity: 0.55,
       depthWrite: false,
@@ -385,6 +440,22 @@ export class JarvisAvatarScene {
     this.particlePoints = new THREE.Points(geo, mat);
     this.scene.add(this.particlePoints);
     this.disposables.push(geo, mat);
+  }
+
+  private buildTransitionEnergyWave() {
+    const waveGeo = new THREE.PlaneGeometry(PORTRAIT_WIDTH * 1.25, 0.34);
+    const waveMat = new THREE.MeshBasicMaterial({
+      map: this.energyWaveTexture,
+      color: 0x67e8f9,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.energyWaveMesh = new THREE.Mesh(waveGeo, waveMat);
+    this.energyWaveMesh.position.set(0, -1.4, 0.28);
+    this.headRigGroup.add(this.energyWaveMesh);
+    this.disposables.push(waveGeo, waveMat);
   }
 
   private loadPortraitRig() {
@@ -493,21 +564,24 @@ export class JarvisAvatarScene {
       delta
     );
 
-    // Smooth glow & gradual smile onset on hover, slow gentle relaxation on leave
-    const hoverLambda = this.targetHover > 0.5 ? 4.2 : 2.6;
-    const smileLambda = this.targetHover > 0.5 ? 3.8 : 2.4;
+    const hoverLambda = this.targetHover > 0.5 ? 5.4 : 2.8;
     this.dampedHover = THREE.MathUtils.damp(
       this.dampedHover,
       this.targetHover,
       hoverLambda,
       delta
     );
-    this.dampedSmile = THREE.MathUtils.damp(
-      this.dampedSmile,
-      this.targetHover * 0.85,
-      smileLambda,
-      delta
-    );
+
+    // Deterministic 3-step cinematic transformation timeline (0 -> 1 enter, 1 -> 0 leave)
+    if (this.targetHover > 0.5) {
+      this.rawTransform = Math.min(1, this.rawTransform + delta / 0.92);
+    } else {
+      this.rawTransform = Math.max(0, this.rawTransform - delta / 0.88);
+    }
+
+    const dissolve = smoothstep(0.14, 0.72, this.rawTransform);
+    const energyPhase = THREE.MathUtils.clamp((this.rawTransform - 0.08) / 0.72, 0, 1);
+    const transitionEnergy = Math.sin(energyPhase * Math.PI);
 
     const blinkValue = this.updateBlink(elapsed, delta);
 
@@ -526,7 +600,8 @@ export class JarvisAvatarScene {
       u.uTime.value = elapsed;
       u.uHover.value = this.dampedHover;
       u.uBlink.value = blinkValue;
-      u.uSmile.value = this.dampedSmile;
+      u.uDissolve.value = dissolve;
+      u.uTransitionEnergy.value = transitionEnergy;
       u.uEyeLook.value.copy(this.dampedPointer);
     }
 
@@ -534,31 +609,66 @@ export class JarvisAvatarScene {
       const w = this.wireframeMaterial.uniforms;
       w.uTime.value = elapsed;
       w.uHover.value = this.dampedHover;
+      w.uDissolve.value = dissolve;
+      w.uTransitionEnergy.value = transitionEnergy;
     }
 
-    const ringSpeed = 0.22 + this.dampedHover * 0.42;
+    if (this.energyWaveMesh) {
+      const waveMat = this.energyWaveMesh.material as THREE.MeshBasicMaterial;
+      waveMat.opacity = transitionEnergy * 0.52;
+      this.energyWaveMesh.position.y = THREE.MathUtils.lerp(-1.45, 1.45, dissolve);
+    }
+
+    const ringSpeed = 0.22 + this.dampedHover * 0.45 + transitionEnergy * 0.9;
     if (this.outerScanRing) {
       this.outerScanRing.rotation.z += delta * ringSpeed * 0.45;
       (this.outerScanRing.material as THREE.MeshBasicMaterial).opacity =
-        0.18 + 0.18 * this.dampedHover;
+        0.20 + 0.20 * this.dampedHover + 0.16 * transitionEnergy;
     }
     if (this.innerScanRing) {
       this.innerScanRing.rotation.z -= delta * ringSpeed * 0.75;
       (this.innerScanRing.material as THREE.MeshBasicMaterial).opacity =
-        0.24 + 0.22 * this.dampedHover;
+        0.26 + 0.24 * this.dampedHover + 0.16 * transitionEnergy;
     }
     if (this.tickInstanced) {
       this.tickInstanced.rotation.z += delta * ringSpeed * 0.25;
+      (this.tickInstanced.material as THREE.MeshBasicMaterial).opacity =
+        0.32 + 0.28 * this.dampedHover;
+    }
+    if (this.emitterRimMesh) {
+      (this.emitterRimMesh.material as THREE.MeshBasicMaterial).opacity =
+        0.52 + 0.28 * this.dampedHover + 0.16 * transitionEnergy;
+    }
+    if (this.emitterDiscMesh) {
+      (this.emitterDiscMesh.material as THREE.MeshBasicMaterial).opacity =
+        0.65 + 0.22 * this.dampedHover;
     }
 
-    if (this.particlePoints && this.particleBaseY) {
-      this.particlePoints.rotation.y = elapsed * 0.045;
+    if (this.particlePoints && this.particleBasePos && this.particleSeeds) {
+      this.particlePoints.rotation.y = elapsed * (0.045 + transitionEnergy * 0.08);
+      const pMat = this.particlePoints.material as THREE.PointsMaterial;
+      pMat.opacity = 0.52 + transitionEnergy * 0.40 + this.dampedHover * 0.10;
+      pMat.size = 0.065 + transitionEnergy * 0.025;
+
       const posAttr = this.particlePoints.geometry.getAttribute(
         'position'
       ) as THREE.BufferAttribute;
       for (let i = 0; i < posAttr.count; i++) {
-        const y = this.particleBaseY[i] + Math.sin(elapsed * 0.75 + i) * 0.05;
-        posAttr.setY(i, y);
+        const bx = this.particleBasePos[i * 3];
+        const by = this.particleBasePos[i * 3 + 1];
+        const bz = this.particleBasePos[i * 3 + 2];
+        const seed = this.particleSeeds[i];
+
+        const floatY = Math.sin(elapsed * 0.75 + seed) * 0.05;
+        const burstLift = transitionEnergy * (0.28 + 0.18 * Math.sin(seed * 3.0));
+        const radialSpread = 1.0 + transitionEnergy * 0.22;
+
+        posAttr.setXYZ(
+          i,
+          bx * radialSpread + Math.cos(elapsed + seed) * transitionEnergy * 0.06,
+          by + floatY + burstLift,
+          bz + Math.sin(elapsed + seed) * transitionEnergy * 0.08
+        );
       }
       posAttr.needsUpdate = true;
     }
