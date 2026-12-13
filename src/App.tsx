@@ -4,6 +4,7 @@ import { AboutEducationSection } from './components/AboutEducationSection';
 import { ContactSection } from './components/ContactSection';
 import { Footer } from './components/Footer';
 import { HeroSection } from './components/HeroSection';
+import { HumanQuoteSection } from './components/HumanQuoteSection';
 import { JourneySection } from './components/JourneySection';
 import { Navbar } from './components/Navbar';
 import { ProjectsSection } from './components/ProjectsSection';
@@ -115,6 +116,8 @@ export default function App() {
           >
             <JourneySection />
           </motion.div>
+
+          <HumanQuoteSection />
 
           <motion.div
             initial={{ opacity: 0, y: 12 }}
